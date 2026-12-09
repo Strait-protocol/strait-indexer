@@ -443,8 +443,8 @@ verification examples.
 ### Quick start
 
 ```bash
-git clone https://github.com/Godbrand0/strait
-cd strait && cp .env.example .env
+git clone https://github.com/Strait-protocol/strait-indexer
+cd strait-indexer && cp .env.example .env
 ```
 
 Edit `.env` — the defaults target **Hemi mainnet** (keyless) and a keyless Ethereum node,
