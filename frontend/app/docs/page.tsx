@@ -14,7 +14,7 @@ export default function DocsPage() {
       <NavBar
         extras={
           <a
-            href="https://github.com/Godbrand0/strait"
+            href="https://github.com/Strait-protocol/strait-indexer"
             target="_blank"
             rel="noopener noreferrer"
             className="text-zinc-400 hover:text-white transition-colors"

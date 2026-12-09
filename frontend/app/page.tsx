@@ -37,7 +37,7 @@ function Nav() {
         </div>
         <div className="flex items-center gap-3">
           <a
-            href="https://github.com/strait-data/strait"
+            href="https://github.com/Strait-protocol/strait-indexer"
             className="flex items-center gap-2 text-sm text-zinc-400 hover:text-white transition-colors"
             target="_blank"
             rel="noopener noreferrer"
@@ -860,7 +860,7 @@ function CTA() {
               Get API access →
             </a>
             <a
-              href="https://github.com/strait-data/strait"
+              href="https://github.com/Strait-protocol/strait-indexer"
               className="px-8 py-3.5 border border-white/10 hover:border-white/30 text-zinc-300 rounded-full transition-colors text-sm flex items-center justify-center gap-2"
               target="_blank"
               rel="noopener noreferrer"
@@ -890,7 +890,7 @@ function Footer() {
           <a href="/docs" className="hover:text-white transition-colors">Docs</a>
           <a href="/webhooks" className="hover:text-white transition-colors">Webhooks</a>
           <a
-            href="https://github.com/strait-data/strait"
+            href="https://github.com/Strait-protocol/strait-indexer"
             className="hover:text-white transition-colors"
             target="_blank"
             rel="noopener noreferrer"
