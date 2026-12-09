@@ -193,15 +193,15 @@ pub fn parse_hemi_destination(script: &[u8]) -> Option<[u8; 20]> {
 │    depositTxId = the Bitcoin txid (cross-chain join key)    │
 │    → Strait marks transfer FINALIZED                        │
 └─────────────────────────────────────────────────────────────┘
-                          │  ~90 min (optional, async)
+                          │  next PoP batch + 6 BTC confs (async)
                           ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ 4. PoP keystone anchors the mint block to Bitcoin           │
+│ 4. A PoP keystone ≥ the mint block is published to Bitcoin  │
 │    → Strait sets popAnchored=true (status stays FINALIZED)  │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-**Finality model:** A deposit reaches `FINALIZED` as soon as the hBTC mint is confirmed on Hemi — the user has their funds. Bitcoin-grade finality (`popAnchored=true`) arrives asynchronously (~90 minutes) once a PoP keystone covers the mint block. The two are tracked separately so callers can gate on whichever guarantee they need.
+**Finality model:** A deposit reaches `FINALIZED` as soon as the hBTC mint is confirmed on Hemi — the user has their funds. Bitcoin-grade finality (`popAnchored=true`, with the Bitcoin transaction in `popBitcoinTxid`) arrives asynchronously once a published PoP keystone covering the mint block has 6 Bitcoin confirmations; see [pop-anchoring.md](pop-anchoring.md). The two are tracked separately so callers can gate on whichever guarantee they need.
 
 **Failure states:** A `BTC_TO_HEMI` deposit can reach `REORGED` if the Hemi mint transaction is rolled back by a Hemi chain reorganization before the deposit is indexed as FINALIZED. The Bitcoin-side transaction is unaffected — the user's BTC is still locked in the custody address and a new `DepositConfirmed` event will be emitted when the transaction is re-included. If you display transfer status to users, treat `REORGED` as retriable, not permanent.
 

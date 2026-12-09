@@ -25,6 +25,7 @@ Swap `https://api.straitprotocol.com` for `http://localhost:8080` in the example
 | `GET  /graphql` | GraphQL | In-browser GraphiQL playground |
 | `GET  /transfers?limit=&offset=` | REST | List transfers (most recent first) |
 | `GET  /transfers/:id` | REST | One transfer by UUID |
+| `GET  /pop/finality/:hemiBlock` | REST | Bitcoin finality for any Hemi block (see [pop-anchoring.md](pop-anchoring.md)) |
 | `GET  /health` | REST | Liveness |
 | `GET  /health/db` | REST | Database connectivity |
 | `POST /webhooks` | REST | Register a webhook subscription (see [§10](#10-webhooks)) |
@@ -51,7 +52,9 @@ single tunnel transfer.
 | `amount` | `amount` | String | **Atomic units** (satoshis or wei) as a plain decimal string. See [§5](#5-amounts). |
 | `sender` | `sender` | String | Origin address (EVM `0x…` or a Bitcoin address). See the `BTC_TO_HEMI` caveat in [§6](#6-field-caveats). |
 | `recipient` | `recipient` | String | Destination address. |
-| `status` | `status` | Enum | `INITIATED` \| `FINALIZED` \| `FAILED` \| `REORGED`. |
+| `assetDecimals` | `asset_decimals` | Int? | Decimals of `amount` (8 for BTC, 18 for ETH, the token's own for ERC-20s). `null` only for an ERC-20 whose decimals are unknown. |
+| `assetContract` | `asset_contract` | String? | ERC-20 contract address on the chain the event was observed on; `null` for native BTC / ETH. |
+| `status` | `status` | Enum | `INITIATED` \| `PROVING` \| `FINALIZED` \| `FAILED` \| `REORGED`. `ANCHORED` exists in the enum but is reserved and not currently set. See [§3](#3-the-transfer-lifecycle). |
 | `sourceChain` | `source_chain` | Enum | `BITCOIN` \| `HEMI` \| `ETHEREUM`. |
 | `sourceTxHash` | `source_tx_hash` | String | Tx hash on the source chain. |
 | `sourceBlock` | `source_block` | Int | Source block height (`0` = source leg not yet observed; see [§6](#6-field-caveats)). |
@@ -59,10 +62,16 @@ single tunnel transfer.
 | `destChain` | `dest_chain` | Enum? | Destination chain, or `null` if not yet known. |
 | `destTxHash` | `dest_tx_hash` | String? | Destination tx hash, or `null`. |
 | `destBlock` | `dest_block` | Int? | Destination block height, or `null`. |
-| `popAnchored` | `pop_anchored` | Bool | Whether the transfer is PoP-anchored to Bitcoin. |
-| `popKeystoneBlock` | `pop_keystone_block` | Int? | Hemi keystone block (multiple of 25) that anchored it. |
-| `popScore` | `pop_score` | Int? | Aggregate PoP score of the anchoring keystone. |
-| `popAnchoredAt` | `pop_anchored_at` | DateTime? | When it anchored. |
+| `sourceFee` | `source_fee` | String? | Network fee on the source leg, atomic units (wei or sats), or `null`. |
+| `destFee` | `dest_fee` | String? | Network fee on the destination leg, atomic units (wei or sats), or `null`. |
+| `withdrawalHash` | `withdrawal_hash` | String? | `HEMI_TO_ETH` only: the OP Stack withdrawal hash (from Hemi's `MessagePassed` log), the key Ethereum's `OptimismPortal` proves and finalizes by. |
+| `provenAt` | `proven_at` | DateTime? | `HEMI_TO_ETH` only: when the withdrawal was proven on Ethereum. |
+| `popAnchored` | `pop_anchored` | Bool | The transfer's Hemi block is Bitcoin-final: a PoP keystone publication covering it has 6+ Bitcoin confirmations. Independent of `status`. |
+| `popKeystoneBlock` | `pop_keystone_block` | Int? | The published Hemi keystone (multiple of 25, ≥ the transfer's Hemi block) that anchors it. |
+| `popBitcoinTxid` | `pop_btc_txid` | String? | The Bitcoin transaction carrying that keystone publication: the proof. |
+| `popBitcoinBlock` | `pop_btc_block` | Int? | Its Bitcoin block height. |
+| `popAnchoredAt` | `pop_anchored_at` | DateTime? | Bitcoin block time of the publication. |
+| `popScore` | `pop_score` | Int? | Only set if `PoPPayoutsV2` payouts anchored the transfer (not active on mainnet); otherwise `null`. |
 | `initiatedAt` | `initiated_at` | DateTime | When the transfer was first observed. |
 | `finalizedAt` | `finalized_at` | DateTime? | When it reached `FINALIZED`, or `null`. |
 | — | `created_at`, `updated_at` | DateTime | REST only — row bookkeeping timestamps. |
@@ -79,12 +88,12 @@ single tunnel transfer.
 
 ## 3. The transfer lifecycle
 
-`status` is what you poll for. All routes go directly from `INITIATED` to `FINALIZED`:
+`status` is what you poll for. Routes go from `INITIATED` to `FINALIZED`; `HEMI_TO_ETH` passes through `PROVING` in between:
 
 ```
 ETH_TO_HEMI  (deposit) :  INITIATED ─────────────► FINALIZED
 BTC_TO_HEMI  (deposit) :  INITIATED ─────────────► FINALIZED   (at Hemi mint)
-HEMI_TO_ETH  (withdraw):  INITIATED ─────────────► FINALIZED   (after L1 challenge window)
+HEMI_TO_ETH  (withdraw):  INITIATED ──► PROVING ──► FINALIZED   (proven on L1, then the challenge window)
 HEMI_TO_BTC  (withdraw):  INITIATED ─────────────► FINALIZED   (when BTC payout detected)
 ```
 
@@ -93,7 +102,7 @@ HEMI_TO_BTC  (withdraw):  INITIATED ─────────────► F
 - `FAILED` — terminal failure. For `HEMI_TO_BTC`: the operator did not pay the Bitcoin payout within the deadline and a `WithdrawalChallengeSuccess` event fired on `BitcoinTunnelManager` — the user's hBTC is automatically re-minted to them by the contract. The transfer is terminal; no further action is needed. Users who receive a FAILED `HEMI_TO_BTC` should see their hBTC balance restored on Hemi.
 - `REORGED` — the source-chain transaction was rolled back by a chain reorganization before the transfer completed. The user's funds are safe on the source chain (a reorg undoes the transaction, so the tokens were never spent), but the transfer will not proceed. The user must re-initiate the transfer from scratch. REORGED can occur on any chain — Bitcoin (rare, deep reorgs only), Ethereum, or Hemi — if a block containing the initiating transaction is orphaned.
 
-**PoP anchoring is separate from `FINALIZED`.** For `BTC_TO_HEMI` deposits, the transfer reaches `FINALIZED` as soon as the hBTC mint is confirmed on Hemi — the user has their funds. Bitcoin-grade finality (anchoring to the Bitcoin chain via Hemi's Proof-of-Publication system) is tracked independently by the `popAnchored` / `popKeystoneBlock` fields and does not gate `FINALIZED`. When a PoP keystone covers a deposit's mint block, `popAnchored` flips to `true` while `status` stays `FINALIZED`.
+**Bitcoin finality is separate from `FINALIZED`.** A deposit reaches `FINALIZED` as soon as the funds are minted on Hemi: the user has them. Bitcoin-grade finality (Hemi's Proof-of-Proof anchoring) is tracked independently by the `popAnchored` fields, on all four routes, and never gates `FINALIZED`. Once a PoP keystone publication covering the transfer's Hemi block (its source block for withdrawals, its mint block for deposits) has 6 Bitcoin confirmations, `popAnchored` flips to `true` and `popBitcoinTxid` names the Bitcoin transaction; `status` doesn't change. See [pop-anchoring.md](pop-anchoring.md).
 
 A robust integration treats `FINALIZED` as "done" and anything else as "in flight."
 
@@ -147,6 +156,14 @@ A robust integration treats `FINALIZED` as "done" and anything else as "in fligh
 
 # Which route dominates a window (share is 0–1 of total transfers).
 { routeBreakdown(window: LAST_7D) { route transferCount share } }
+
+# Bitcoin finality for any Hemi block, from PoP keystone publications.
+# status: ANCHORED | PENDING (no publication covers it yet) | NOT_COVERED (before Strait's range)
+{
+  popFinality(hemiBlock: 5757610) {
+    status keystoneBlock bitcoinTxid bitcoinBlock confirmations bitcoinFinal superFinal
+  }
+}
 ```
 
 All list queries accept `limit` (1–500, default 50) and `offset` (default 0).
@@ -159,10 +176,15 @@ curl 'https://api.straitprotocol.com/transfers?limit=20&offset=0'
 
 # One transfer
 curl 'https://api.straitprotocol.com/transfers/a2ce3b2d-7110-520c-8999-d21d1f88d1e5'
+
+# Bitcoin finality for a Hemi block
+curl 'https://api.straitprotocol.com/pop/finality/5757610'
 ```
 
 REST responses wrap the payload: `{ "transfers": [...], "limit": 20, "offset": 0 }`
-and `{ "transfer": {...} }`. Fields are **snake_case** (vs camelCase in GraphQL).
+and `{ "transfer": {...} }`. Transfer fields are **snake_case** (vs camelCase in GraphQL).
+The finality lookup returns `{ "finality": {...} }` with the same camelCase fields as
+GraphQL `popFinality`.
 
 ---
 
@@ -206,18 +228,21 @@ These reflect what is reliably populated **today**:
   tx has a `from`. Rather than guess, Strait stores a stable identifier keyed to the
   deposit's own txid. This is permanent, not a placeholder awaiting enrichment — don't
   poll waiting for it to become a real address.
-- **`popAnchored` / PoP fields** are set when a PoP keystone covers a `BTC_TO_HEMI`
-  deposit's Hemi mint block. PoP anchoring is not required for `FINALIZED` — a deposit
-  reaches `FINALIZED` at mint, and `popAnchored` upgrades to `true` independently when
-  the keystone fires. If PoP is not yet active on the network, `popAnchored` stays
-  `false` but `status` is still `FINALIZED`.
+- **`popAnchored` / PoP fields** are set once a PoP keystone publication covering the
+  transfer's Hemi block has 6 Bitcoin confirmations, which depends on when miners publish
+  their next batch (plus ~1 hour of confirmations). Only transfers whose Hemi block is
+  after the node's `POP_SCAN_START_HEIGHT` are eligible; older ones stay `false`. A
+  node without the PoP scanner configured never sets them.
 - **Withdrawals** stay `INITIATED` until their destination leg is matched. ETH
   withdrawals go through two on-chain steps before `FINALIZED`: someone must call
   `proveWithdrawalTransaction` on Ethereum (advances to `PROVING` — Strait does not do
   this automatically, and an un-proven withdrawal waits indefinitely, not just ~1 day),
   then Hemi's ~1 day challenge window elapses (shortened from the standard OP Stack
   7 days by anchoring finality to Bitcoin via PoP) before `finalizeWithdrawalTransaction`
-  releases the funds.
+  releases the funds. Strait tracks both steps by the transfer's `withdrawalHash`: it
+  reads `OptimismPortal.provenWithdrawals` (→ `PROVING`, sets `provenAt`) and matches the
+  portal's `WithdrawalFinalized` log (→ `FINALIZED`, with the claim tx as the
+  destination leg; → `FAILED` if the relay reverted).
 
 ---
 

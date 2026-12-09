@@ -164,11 +164,15 @@ does not start until step 2 happens, so an un-proven withdrawal can sit indefini
    → ETHBridgeFinalized event emitted on L1StandardBridgeProxy; funds released.
 ```
 
-**Indexer note:** Strait watches `WithdrawalProven` on `OptimismPortal` (when
-`ETH_OPT_PORTAL_CONTRACT` is configured) to advance a withdrawal from `INITIATED` to
-`PROVING`, and `ETHBridgeFinalized` on L1 to advance `PROVING` → `FINALIZED`. Strait does
-not submit the proof itself — today this is a manual step for the withdrawing user (or
-a relayer acting on their behalf).
+**Indexer note:** Strait tracks each Hemi → ETH withdrawal by its `withdrawalHash` (from
+the Hemi `MessagePassed` log), not by matching addresses or amounts. When
+`ETH_OPT_PORTAL_CONTRACT` is configured, a reconciler reads
+`OptimismPortal.provenWithdrawals(hash)` to advance `INITIATED` → `PROVING`, and
+`finalizedWithdrawals(hash)` plus the portal's `WithdrawalFinalized` log to advance
+`PROVING` → `FINALIZED` (or `FAILED` if the relay reverted). Finding the claim block uses
+a binary search over historical state, so the Ethereum RPC must serve archive reads.
+Strait does not submit the proof itself — today this is a manual step for the
+withdrawing user (or a relayer acting on their behalf).
 
 ### Events to index
 
@@ -209,15 +213,15 @@ the `logs` field, ignoring `type`.
 
 ## PoP anchoring
 
-Hemi's finality is anchored to Bitcoin via Proof-of-Publication (PoP). Every 25 Hemi blocks (~5 minutes) is a **keystone**. PoP miners publish keystone commitments to Bitcoin. When enough miners have published, the `PoPPayoutsV2` contract emits:
+Hemi's finality is anchored to Bitcoin via Proof-of-Proof (PoP). Every 25th Hemi block is a **keystone**. PoP miners publish keystones to Bitcoin as `OP_RETURN` outputs (`"HEMI"` + a 76-byte abbreviated keystone), in batches. A published keystone commits to the keystone chain before it, so:
 
-```solidity
-event PayoutRoundExecuted(uint64 indexed blockRewarded, uint256 rewardPool, uint256 popScore);
-```
+> Hemi block **N** is anchored by the **earliest Bitcoin publication of any valid keystone ≥ N**.
 
-Any Hemi block in `(blockRewarded - 25, blockRewarded]` is now Bitcoin-anchored.
+Strait reads these publications directly from Bitcoin, by following the PoP miner wallets, validates each one against the canonical Hemi block, and marks transfers `popAnchored` once the anchoring publication has 6 Bitcoin confirmations. It applies to all four routes: the Hemi block is the source block for withdrawals and the mint block for deposits.
 
-See [pop-anchoring.md](pop-anchoring.md) for the full guide.
+The `PoPPayoutsV2` reward contract (`PayoutRoundExecuted`) is not needed for this: payouts have never run on mainnet, but miners publish regardless.
+
+See [pop-anchoring.md](pop-anchoring.md) for the integrator's guide and [pop-bitcoin-finality.md](pop-bitcoin-finality.md) for how Strait implements it.
 
 ---
 

@@ -12,7 +12,7 @@ A complete tunnel flow touches at least three blockchains — each with differen
 
 1. **Ingest** raw events from Bitcoin, Hemi, and Ethereum independently and concurrently
 2. **Join** related cross-chain events into a single `TunnelTransfer` record using a stateful engine
-3. **Track lifecycle** — `INITIATED → ANCHORED → FINALIZED` — with explicit handling for reorgs and failures
+3. **Track lifecycle** — `INITIATED → (PROVING) → FINALIZED` — with explicit handling for reorgs and failures, plus Bitcoin finality from Hemi's PoP publications
 4. **Serve** the unified dataset via REST + GraphQL and a web dashboard, with a complete audit log
 
 Supported tunnel routes:
@@ -35,7 +35,8 @@ to Postgres/Supabase, and serves them over REST + GraphQL with a web dashboard o
 | Area | Status |
 |---|---|
 | Hemi + Ethereum EVM ingesters (live, reorg-aware) | ✅ Built |
-| Join engine — `TunnelTransfer` lifecycle, PoP anchoring | ✅ Built |
+| Join engine — `TunnelTransfer` lifecycle | ✅ Built |
+| Bitcoin finality from PoP keystone publications (all routes + any-block lookup) | ✅ Built |
 | Bitcoin custody watcher (BitcoinKit, OP_RETURN decode) | ✅ Built — all 9 mainnet vault custody addresses configured |
 | Postgres/Supabase persistence + auto-migrations | ✅ Built |
 | Checkpointing / resumability / historical backfill | ✅ Built |
@@ -182,69 +183,41 @@ The OP_RETURN output must be within the first 8 outputs of the transaction.
 
 ---
 
-## PoP Anchoring — `PoPPayoutsV2`
+## PoP Anchoring — Bitcoin finality
 
-Hemi anchors its blocks to Bitcoin through Proof-of-Publication (PoP) miners. Strait watches `PoPPayoutsV2` to advance BTC→Hemi transfers from `INITIATED` to `ANCHORED`.
+Hemi anchors its blocks to Bitcoin through Proof-of-Proof (PoP): every **25th Hemi block** is a **keystone**, and PoP miners publish keystones in Bitcoin transactions (an `OP_RETURN` output: `"HEMI"` + a 76-byte abbreviated keystone). Strait reads those publications **directly from Bitcoin** and uses them to mark transfers Bitcoin-final, with the Bitcoin transaction as proof. Full write-up: [`docs/pop-bitcoin-finality.md`](docs/pop-bitcoin-finality.md).
 
-### Contract
+### The finality rule
 
-| Network | Address |
-|---|---|
-| Hemi Sepolia (testnet) | `0x4a3b61C586DB4CD219E85aC0697b66916c7457AB` |
-| Hemi Mainnet (canonical) | `0x9a23ab7cb11cfb96e577da52a6ad5211ff24434b` |
-| Hemi Mainnet (first deployment) | `0x9417dd2eba413cfc11e8d8e368c007bfa1385a40` |
+A published keystone commits to the keystone chain before it, so:
 
-Source: [`hemilabs/pop-payouts`](https://github.com/hemilabs/pop-payouts)
+> Hemi block **N** is anchored by the **earliest Bitcoin publication of any valid keystone ≥ N**.
 
-### How it works
+That is often a later keystone than N's own: miners publish in batches, and not every keystone is published. Each publication is checked against the canonical Hemi block (hash, parent hash, state root) before it counts.
 
-Every **25 Hemi blocks** (~5 minutes) is a **keystone**. When PoP miners publish a keystone commitment to Bitcoin, the sequencer calls `mintPoPRewards()` on `PoPPayoutsV2`, which emits:
+| Threshold | Confirmations | Used for |
+|---|---|---|
+| Bitcoin-final | 6 (`POP_MIN_CONFIRMATIONS`) | Sets `popAnchored` on transfers |
+| Super-final | 10 | Hemi's own threshold; reported by the `popFinality` lookup |
 
-```solidity
-event PayoutRoundExecuted(uint64 indexed blockRewarded, uint256 rewardPool, uint256 popScore);
-```
+A transfer's Hemi block is its **source block** for withdrawals and its **mint block** (`destBlock`) for deposits, so all four routes get Bitcoin finality. `popAnchored` never changes `status`: a deposit is `FINALIZED` at mint, and becomes Bitcoin-final later.
 
-`blockRewarded` is always a multiple of 25. All Hemi blocks in `(blockRewarded - 25, blockRewarded]` are now PoP-anchored on Bitcoin.
+### How Strait reads publications
 
-### Verification logic
+The node's PoP scanner follows the transaction history of the known PoP miner wallets (`POP_MINER_ADDRESSES`) through an Esplora API such as mempool.space, instead of downloading every Bitcoin block. The first sync reads back to `POP_SCAN_START_HEIGHT` (a few MB); after that it's about one request per miner per minute. Publications from wallets not in the list aren't seen, which can only make Strait name a later publication as the anchor: it can understate finality, never overstate it.
 
-A transfer whose Hemi mint landed at block `N` is anchored when:
-
-```
-keystone_for(N) = ceil(N / 25) * 25
-anchored when: PayoutRoundExecuted(blockRewarded >= keystone_for(N))
-```
-
-**Example:**
-
-```
-Transfer DepositConfirmed at Hemi block 12351
-  keystone_for(12351) = 12375
-
-PayoutRoundExecuted(blockRewarded=12375) fires
-  → covers blocks (12350, 12375]
-  → block 12351 is included ✓
-  → transfer advances to ANCHORED
-```
-
-### Checking anchoring status directly
+### Any Hemi block
 
 ```bash
-# Query lastBlockRewarded — any block <= this value is PoP-anchored
-cast call 0x4a3b61C586DB4CD219E85aC0697b66916c7457AB \
-  "lastBlockRewarded()(uint64)" \
-  --rpc-url https://testnet.rpc.hemi.network/rpc
-
-# Example: returns 125000
-# Transfer minted at block 124990 → keystone 125000
-# 125000 <= 125000 → anchored ✓
-# Transfer minted at block 125001 → keystone 125025
-# 125025 > 125000 → not yet anchored
+curl https://api.straitprotocol.com/pop/finality/5757610
+# → status ANCHORED, keystoneBlock 5757625, bitcoinTxid …, confirmations, bitcoinFinal, superFinal
 ```
 
-### Note on `popScore`
+The same lookup is the GraphQL `popFinality(hemiBlock:)` query.
 
-A `popScore` of `0` means no miners published that keystone to Bitcoin, but the sequencer still processed the round. **A zero score does not mean the keystone is unanchored** — it means there were no publications scored, but the round was still executed and the block range is still considered PoP-finalized for Strait's purposes.
+### `PoPPayoutsV2` (miner rewards, not yet active)
+
+Hemi's `PoPPayoutsV2` contract pays PoP miners and emits `PayoutRoundExecuted(blockRewarded, rewardPool, popScore)` per rewarded keystone. Payouts have never run on mainnet (`lastBlockRewarded() = 0` on both deployments, checked November 2026), but miners publish to Bitcoin regardless, which is why Strait reads Bitcoin directly. Strait still watches the contract (`HEMI_POP_PAYOUTS_CONTRACT`): if payouts start, a payout round for keystone `K` also marks `BTC_TO_HEMI` deposits minted in `(K-25, K]` anchored and fills `popScore`. `popScore` is `null` for transfers anchored from Bitcoin publications.
 
 ---
 
@@ -261,12 +234,13 @@ TunnelTransfer
   amount          BigDecimal (satoshis for BTC, wei for ETH, token units for ERC20)
   sender          source-chain address
   recipient       destination-chain address
-  status          INITIATED | ANCHORED | FINALIZED | FAILED | REORGED
+  status          INITIATED | PROVING | FINALIZED | FAILED | REORGED  (ANCHORED reserved, not set)
   initiated_at    timestamp
   finalized_at    timestamp (null until finalized)
   source_tx       ChainTransaction (chain, hash, block, confirmations, timestamp)
   destination_tx  ChainTransaction (null until finalized)
-  pop_proofs      [] keystone anchoring records (BTC routes) — one per PayoutRoundExecuted
+  pop_anchored    Bitcoin-final via a PoP keystone publication (independent of status)
+  pop_keystone_block, pop_btc_txid, pop_btc_block, pop_anchored_at — the Bitcoin proof
   reorg_events    [] full audit log of reorgs that touched this transfer
 ```
 
@@ -278,11 +252,10 @@ Bitcoin UTXO detected at custody address
   → INITIATED   (Strait sees the Bitcoin deposit via BitcoinKit)
 
 DepositConfirmed emitted on Hemi (depositTxId is the join key)
-  — transfer now has a Hemi destination block N
+  → FINALIZED   (hBTC minted at Hemi block N — the user has their funds)
 
-PoPPayoutsV2.PayoutRoundExecuted(blockRewarded=K) fires, where K = ceil(N/25)*25
-  → ANCHORED    (keystone K covers block N — PoP-anchored on Bitcoin)
-  — typically ~5-30 min after DepositConfirmed (next keystone boundary)
+A keystone >= N is published to Bitcoin and reaches 6 confirmations
+  → popAnchored = true   (status stays FINALIZED; the Bitcoin tx is recorded as proof)
 
 Bitcoin reorg covers the deposit block → REORGED (record preserved)
 ```
@@ -292,11 +265,11 @@ Bitcoin reorg covers the deposit block → REORGED (record preserved)
 WithdrawalInitiated emitted on Hemi (uuid assigned)
   → INITIATED
 
-Bitcoin payout tx detected (OP_RETURN uuid matches)
-  → ANCHORED
-
-Bitcoin payout reaches confirmation depth
+Bitcoin payout tx detected (OP_RETURN uuid matches) and confirmed
   → FINALIZED   (up to ~12 hours for operator processing)
+
+Operator misses the deadline → WithdrawalChallengeSuccess
+  → FAILED      (hBTC re-minted to the user)
 ```
 
 **ETH→Hemi:**
@@ -310,11 +283,14 @@ ETHBridgeFinalized / ERC20BridgeFinalized on Hemi
 
 **Hemi→ETH:**
 ```
-ETHBridgeInitiated on Hemi
+ETHBridgeInitiated on Hemi (withdrawalHash from the MessagePassed log)
   → INITIATED
 
-Release confirmed on Ethereum
-  → FINALIZED   (~40 min + up to 24h proof submission window)
+Withdrawal proven on Ethereum's OptimismPortal (anyone can prove it)
+  → PROVING     (provenAt set; the ~1 day challenge window starts)
+
+finalizeWithdrawalTransaction → WithdrawalFinalized on Ethereum
+  → FINALIZED   (or FAILED if the relay reverted)
 ```
 
 ---
@@ -331,18 +307,25 @@ type Query {
   transfers(limit: Int = 50, offset: Int = 0): [Transfer!]!
   transfer(id: UUID!): Transfer
   transfersByRecipient(recipient: String!, limit: Int = 50, offset: Int = 0): [Transfer!]!
-  stats: Stats!
+  # Free-text search (tx hash, address, Bitcoin txid, …) plus status / route filters
+  searchTransfers(query: String, status: String, route: String, limit: Int = 50, offset: Int = 0): [Transfer!]!
+  stats(window: TimeWindow = ALL_TIME): Stats!   # LAST_24H | LAST_7D | LAST_30D | ALL_TIME
+  analyticsSeries(window: TimeWindow!, granularity: Granularity!): [AnalyticsBucket!]!
+  routeBreakdown(window: TimeWindow!): [RouteBreakdown!]!
+  popFinality(hemiBlock: Int!): PopFinality!     # Bitcoin anchor for any Hemi block
 }
 
 type Transfer {
   id: UUID!
-  asset: String!            # BTC | ETH | ERC20
+  asset: String!            # BTC | ETH | ERC-20 symbol
+  assetDecimals: Int
+  assetContract: String
   direction: String!        # IN | OUT
   route: String!            # BTC_TO_HEMI | HEMI_TO_BTC | ETH_TO_HEMI | HEMI_TO_ETH
   amount: String!           # atomic units (sats for BTC, wei for ETH)
   sender: String!
   recipient: String!
-  status: String!           # INITIATED | ANCHORED | FINALIZED | FAILED | REORGED
+  status: String!           # INITIATED | PROVING | FINALIZED | FAILED | REORGED
   sourceChain: String!
   sourceTxHash: String!
   sourceBlock: Int!
@@ -350,15 +333,30 @@ type Transfer {
   destChain: String
   destTxHash: String
   destBlock: Int
-  popAnchored: Boolean!     # anchored to Bitcoin via PoP keystone
-  popKeystoneBlock: Int
-  popScore: Int
-  popAnchoredAt: DateTime
+  sourceFee: String
+  destFee: String
+  withdrawalHash: String    # HEMI_TO_ETH only
+  provenAt: DateTime        # HEMI_TO_ETH only
+  popAnchored: Boolean!     # Bitcoin-final via a PoP keystone publication
+  popKeystoneBlock: Int     # the anchoring keystone (>= the transfer's Hemi block)
+  popBitcoinTxid: String    # Bitcoin tx of that publication
+  popBitcoinBlock: Int
+  popAnchoredAt: DateTime   # Bitcoin block time of the publication
+  popScore: Int             # only set by PoPPayoutsV2 payouts (not active on mainnet)
   initiatedAt: DateTime!
   finalizedAt: DateTime
 }
 
-type Stats { totalTransfers: Int! }
+type Stats {
+  totalTransfers: Int!
+  initiated: Int!
+  proving: Int!
+  anchored: Int!
+  finalized: Int!
+  failed: Int!
+  reorged: Int!
+  popAnchored: Int!
+}
 ```
 
 **Recent transfers:**
@@ -376,7 +374,7 @@ type Stats { totalTransfers: Int! }
 
 ```graphql
 { transfer(id: "5eed0001-0000-4000-8000-000000000001") {
-    route amount status popAnchored popKeystoneBlock popScore
+    route amount status popAnchored popKeystoneBlock popBitcoinTxid
     sourceTxHash destTxHash finalizedAt
 } }
 ```
@@ -387,8 +385,17 @@ type Stats { totalTransfers: Int! }
 { transfersByRecipient(recipient: "0xab...") { route asset amount status } }
 ```
 
-The REST endpoint `GET /transfers?limit=&offset=` returns the same records as JSON, and
-`GET /health` is a liveness probe.
+**Bitcoin finality for any Hemi block:**
+
+```graphql
+{ popFinality(hemiBlock: 5757610) {
+    status keystoneBlock bitcoinTxid bitcoinBlock confirmations bitcoinFinal superFinal
+} }
+```
+
+REST: `GET /transfers?limit=&offset=` and `GET /transfers/:id` return the same records as
+JSON, `GET /pop/finality/:hemiBlock` serves the finality lookup, and `GET /health`
+(`/health/db` to include the database) is a liveness probe.
 
 ### Webhooks
 
@@ -517,7 +524,12 @@ ETH_TUNNEL_CONTRACT=0x5eaa10F99e7e6D177eF9F74E519E319aa49f191e
 | `HEMI_TUNNEL_CONTRACT` | `0x4200...0010` | L2StandardBridge — ETH/ERC-20 routes |
 | `HEMI_BTC_TUNNEL_CONTRACT` | — | BitcoinTunnelManager — BTC routes |
 | `HEMI_BITCOIN_KIT_CONTRACT` | — | BitcoinKit precompile |
-| `HEMI_POP_PAYOUTS_CONTRACT` | — | PoPPayoutsV2 contract; watches PayoutRoundExecuted for BTC→Hemi PoP anchoring |
+| `HEMI_POP_PAYOUTS_CONTRACT` | — | PoPPayoutsV2 contract; watches `PayoutRoundExecuted` in case miner payouts start (not active on mainnet) |
+| `POP_ESPLORA_URL` | — (disabled) | Esplora API for Bitcoin finality, e.g. `https://mempool.space/api` |
+| `POP_MINER_ADDRESSES` | — | Comma-separated PoP miner wallets to follow (mainnet: `17Fv7httdZvqMubbvMkQ9KLPiTSPobxAqF`) |
+| `POP_SCAN_START_HEIGHT` | — | Earliest Bitcoin block to read publications from (mainnet: `951921`) |
+| `POP_MIN_CONFIRMATIONS` | `6` | Bitcoin confirmations before transfers are marked `popAnchored` |
+| `POP_SCAN_DELAY_MS` | `1000` | Pause between history pages while backfilling |
 | `HEMI_START_BLOCK` | `0` | Block to begin indexing from |
 | `HEMI_CONFIRMATION_DEPTH` | `3` | Blocks before a Hemi event is stable |
 | `HEMI_LOG_RANGE` | `100` | Max block range per eth_getLogs (set to 5 for QuickNode Discover, 10 for Alchemy free) |
@@ -580,9 +592,8 @@ Key log lines to watch when verifying the indexer is working:
 INFO strait_evm::ingester: DepositConfirmed — BTC deposited and hBTC minted on Hemi
 INFO strait_evm::ingester: ETHBridgeFinalized (deposit on Hemi)
 INFO strait_evm::ingester: New BTC tunnel vault created — add to watched addresses
-INFO strait_evm::ingester: PayoutRoundExecuted — Hemi blocks anchored on Bitcoin keystone_block=12375 pop_score=342000
-INFO strait_join::engine: Anchoring transfers count=3 keystone_block=12375
-INFO strait_join::engine: Transfer INITIATED → ANCHORED transfer_id=550e8400-...
+INFO strait_node::pop_scanner: PoP miner synced miner=17Fv7h… pages=1 publications=4 synced_to=976400
+INFO strait_node::pop_scanner: Transfers marked Bitcoin-final from PoP publications count=3
 ```
 
 ### Database migrations
@@ -605,7 +616,7 @@ sqlx migrate add <name>   # scaffold a new migration (then edit the .sql)
 | BTC tunnel contract address + ABI | Confirmed — `BitcoinTunnelManager` from [`hemilabs/bitcoin-tunnel-contracts`](https://github.com/hemilabs/bitcoin-tunnel-contracts) |
 | OP_RETURN encoding | Confirmed — 22-byte (raw) or 42-byte (ASCII hex) from `SimpleBitcoinVaultUTXOLogicHelper.sol` |
 | PoP proof contract | Confirmed — `PoPPayoutsV2` via keystone anchoring from [`hemilabs/pop-payouts`](https://github.com/hemilabs/pop-payouts). Testnet: `0x4a3b61C586DB4CD219E85aC0697b66916c7457AB`. Mainnet: two deployments (see Contract Addresses). |
-| `PoPPayoutsV2` mainnet address | Confirmed — two deployments exist, canonical: `0x9a23ab7cb11cfb96e577da52a6ad5211ff24434b`. `mintPoPRewards()` not yet called as of June 2026 — PoP payouts pending Hemi activation. |
+| `PoPPayoutsV2` mainnet address | Confirmed — two deployments exist, canonical: `0x9a23ab7cb11cfb96e577da52a6ad5211ff24434b`. `mintPoPRewards()` not yet called as of November 2026 (`lastBlockRewarded = 0` on both) — PoP payouts pending Hemi activation. |
 | Reorg frequency in production | **Still open** — ask at Hemi office hour |
 
 ---
