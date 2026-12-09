@@ -30,6 +30,7 @@ export default function DocsPage() {
           <Overview />
           <DataModel />
           <Lifecycle />
+          <BitcoinFinality />
           <UsingTheApi />
           <Webhooks />
           <Contracts />
@@ -83,7 +84,8 @@ function Overview() {
         Hemi tunnels move assets across three chains — Bitcoin, Hemi (an OP-Stack L2), and
         Ethereum. Strait watches the tunnel contracts on all three and reconstructs each
         transfer as a single record, tracked from initiation to finality — including
-        Bitcoin-anchored (Proof-of-Proof) finality for BTC routes.
+        Bitcoin finality from Hemi&apos;s Proof-of-Proof publications, with the Bitcoin
+        transaction as proof, for every route.
       </p>
       <p>
         It runs one node per network (mainnet, testnet). Each node is an indexer plus an HTTP
@@ -114,7 +116,11 @@ function DataModel() {
     ["sourceFee / destFee", "String?", "Gas paid on each leg, in the chain's native atomic units."],
     ["withdrawalHash", "String?", "Hemi → ETH only: the OP Stack withdrawal hash Ethereum proves and finalizes by."],
     ["provenAt", "DateTime?", "Hemi → ETH only: when the withdrawal was proven on Ethereum."],
-    ["popAnchored / popKeystoneBlock / popScore", "—", "Bitcoin (PoP) anchoring fields."],
+    ["popAnchored", "Bool", "Bitcoin-final: a PoP publication covering the transfer's Hemi block has 6+ Bitcoin confirmations. Independent of status."],
+    ["popKeystoneBlock", "Int?", "The published Hemi keystone (≥ the transfer's Hemi block) that anchors it."],
+    ["popBitcoinTxid / popBitcoinBlock", "—", "The Bitcoin transaction (and block) carrying that publication: the proof."],
+    ["popAnchoredAt", "DateTime?", "Bitcoin block time of the publication."],
+    ["popScore", "Int?", "Only set by PoPPayoutsV2 payouts (not active on mainnet); otherwise null."],
     ["initiatedAt / finalizedAt", "DateTime", "Real on-chain block times of each milestone."],
   ];
   return (
@@ -208,9 +214,8 @@ function Lifecycle() {
           <li className="flex gap-3">
             <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-xs text-zinc-400">3</span>
             <div>
-              <span className="font-medium text-white">PoP keystone anchors the Hemi block <span className="font-normal text-zinc-500">(async, ~90 min — optional)</span></span>
-              <p className="mt-0.5 text-zinc-400"><Code>PoPPayoutsV2.PayoutRoundExecuted</Code> fires for the keystone covering the mint block. <Code>status</Code> stays <Code>FINALIZED</Code>; Strait sets <Code>popAnchored=true</Code>. This upgrades the transfer to Bitcoin-grade finality independently of <Code>FINALIZED</Code>.</p>
-              <p className="mt-1 text-zinc-500 text-xs">Note: PoP payouts are not yet activated on mainnet as of November 2026. <Code>popAnchored</Code> stays false, but transfers still reach <Code>FINALIZED</Code> at mint.</p>
+              <span className="font-medium text-white">The mint block is anchored to Bitcoin <span className="font-normal text-zinc-500">(async — next PoP batch + 6 Bitcoin confirmations)</span></span>
+              <p className="mt-0.5 text-zinc-400">PoP miners publish a keystone at or above the mint block to Bitcoin. Once that publication has 6 confirmations, Strait sets <Code>popAnchored=true</Code> and records the Bitcoin transaction in <Code>popBitcoinTxid</Code>. <Code>status</Code> stays <Code>FINALIZED</Code>. Every route gets this; see <a href="#bitcoin-finality" className="text-orange-300 hover:underline">Bitcoin finality</a>.</p>
             </div>
           </li>
         </ol>
@@ -282,6 +287,57 @@ function Lifecycle() {
   );
 }
 
+function BitcoinFinality() {
+  return (
+    <Section id="bitcoin-finality" title="Bitcoin finality">
+      <p>
+        Hemi anchors itself to Bitcoin with Proof-of-Proof (PoP). Every 25th Hemi block is a{" "}
+        <strong>keystone</strong>, and PoP miners publish keystones in Bitcoin transactions, in
+        batches. A published keystone commits to every keystone before it, so:
+      </p>
+      <Callout>
+        Hemi block <strong>N</strong> is anchored by the <strong>earliest Bitcoin publication of
+        any valid keystone ≥ N</strong>. Its Bitcoin confirmations are N&apos;s Bitcoin finality.
+      </Callout>
+      <p>
+        Strait reads those publications straight from Bitcoin and checks each one against the
+        real Hemi block (hash, parent hash and state root) before trusting it. A transfer is
+        marked <Code>popAnchored</Code> once the publication covering its Hemi block (the source
+        block for withdrawals, the mint block for deposits) has <strong>6</strong> Bitcoin
+        confirmations; <Code>popBitcoinTxid</Code> names the transaction, so anyone can check it
+        on a Bitcoin explorer. <Code>status</Code> never changes because of it: use{" "}
+        <Code>FINALIZED</Code> for &quot;funds arrived&quot; and <Code>popAnchored</Code> when you
+        need Bitcoin-grade finality, such as for collateral or treasury settlement. The{" "}
+        <Code>transfer.pop_anchored</Code> webhook tells you when it happens.
+      </p>
+
+      <h3 id="bitcoin-finality-lookup" className="text-lg font-semibold text-white pt-2 scroll-mt-24">Any Hemi block</h3>
+      <p>Look up the Bitcoin anchor for any Hemi block, transfer or not:</p>
+      <Pre>{`curl https://api.straitprotocol.com/pop/finality/5757610
+
+# Example response (abridged)
+{ "finality": {
+    "hemiBlock": 5757610,
+    "status": "ANCHORED",          // ANCHORED | PENDING | NOT_COVERED
+    "keystoneBlock": 5757625,      // the published keystone that anchors it
+    "bitcoinTxid": "4202e43a…",
+    "bitcoinBlock": 976349,
+    "confirmations": 12,
+    "bitcoinFinal": true,          // >= 6 confirmations
+    "superFinal": true,            // >= 10, Hemi's own threshold
+    "coveredFromHemiBlock": …,
+    "syncedBitcoinHeight": …
+} }`}</Pre>
+      <p>
+        <Code>PENDING</Code> means no publication covers the block yet: recent blocks wait for the
+        miners&apos; next batch. <Code>NOT_COVERED</Code> means the block is older than the range
+        Strait has read, so it can&apos;t name the first publication. The same lookup is the GraphQL{" "}
+        <Code>popFinality(hemiBlock:)</Code> query.
+      </p>
+    </Section>
+  );
+}
+
 function UsingTheApi() {
   return (
     <Section id="api" title="Using the API">
@@ -304,6 +360,7 @@ function UsingTheApi() {
               ["GET /graphql", "GraphiQL playground"],
               ["GET /transfers?limit=&offset=", "REST: list transfers"],
               ["GET /transfers/:id", "REST: one transfer by UUID"],
+              ["GET /pop/finality/:hemiBlock", "REST: Bitcoin finality for any Hemi block"],
               ["POST /webhooks", "Register a webhook subscription"],
               ["GET · DELETE /webhooks/:id", "Inspect · remove a subscription (token-gated)"],
               ["GET /webhooks/:id/deliveries", "Last 20 delivery attempts (token-gated)"],
@@ -343,7 +400,11 @@ function UsingTheApi() {
     bucketStart route asset transferCount volume } }
 
 # Which route dominates a window (share is 0–1 of total transfers)
-{ routeBreakdown(window: LAST_7D) { route transferCount share } }`}</Pre>
+{ routeBreakdown(window: LAST_7D) { route transferCount share } }
+
+# Bitcoin finality for any Hemi block (ANCHORED | PENDING | NOT_COVERED)
+{ popFinality(hemiBlock: 5757610) {
+    status keystoneBlock bitcoinTxid bitcoinBlock confirmations bitcoinFinal superFinal } }`}</Pre>
 
       <h3 id="api-examples" className="text-lg font-semibold text-white pt-2 scroll-mt-24">Examples</h3>
       <Pre>{`// TypeScript — search via GraphQL
@@ -634,13 +695,11 @@ function Contracts() {
         </table>
       </div>
       <Callout>
-        <strong>PoP anchoring status (November 2026):</strong> The <Code>PoPPayoutsV2</Code>{" "}
-        contracts are deployed on mainnet but <Code>mintPoPRewards()</Code> has not yet been
-        called — <Code>lastBlockRewarded = 0</Code> on both deployments.{" "}
-        <Code>BTC_TO_HEMI</Code> deposits already reach <Code>FINALIZED</Code> at the Hemi
-        mint — PoP anchoring is tracked separately via <Code>popAnchored</Code>. Strait will
-        set <Code>popAnchored=true</Code> automatically once{" "}
-        <Code>PayoutRoundExecuted</Code> events start firing.
+        <strong>PoPPayoutsV2 status (November 2026):</strong> the reward contracts are deployed
+        on mainnet but <Code>mintPoPRewards()</Code> has never been called (
+        <Code>lastBlockRewarded = 0</Code> on both). That doesn&apos;t affect Bitcoin finality:
+        Strait reads PoP publications directly from Bitcoin, following the PoP miner wallets.
+        If payouts start, Strait also picks up <Code>PayoutRoundExecuted</Code>.
       </Callout>
     </Section>
   );
