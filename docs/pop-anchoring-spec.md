@@ -1,5 +1,13 @@
 # Strait — Q3 Integration: PoP Anchoring via PoPPayoutsV2
 
+> **Superseded (historical build spec).** This was the original plan to anchor transfers from
+> `PoPPayoutsV2.PayoutRoundExecuted`. Payouts never activated on mainnet, so Strait now reads
+> PoP keystone publications directly from Bitcoin, for all four routes, using the rule "the
+> earliest publication of any keystone ≥ N anchors block N" rather than the `(K-25, K]`
+> window below. Current docs: [pop-anchoring.md](pop-anchoring.md) and
+> [pop-bitcoin-finality.md](pop-bitcoin-finality.md). The payout-event path described here
+> still exists as a secondary source if payouts ever start.
+
 ## Context
 
 Q3 (PoP proof contract) is resolved. The contract is `PoPPayoutsV2`, not a
